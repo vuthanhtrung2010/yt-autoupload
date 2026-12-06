@@ -368,3 +368,96 @@ async def test_select_playlists_falls_back_to_escape_if_dialog_stays_open():
     await select_playlists(page, "acc1", ["Best Music"])
     done_btn.click.assert_awaited_once()
     page.keyboard.press.assert_awaited_once_with("Escape")
+
+
+@pytest.mark.asyncio
+async def test_select_playlists_auto_creates_missing_playlist():
+    from yt_autosub.uploader import select_playlists
+
+    page = MagicMock()
+
+    trigger = MagicMock()
+    trigger.count = AsyncMock(return_value=1)
+    trigger.scroll_into_view_if_needed = AsyncMock()
+    trigger.click = AsyncMock()
+
+    paper_dialog = MagicMock()
+    paper_dialog.wait_for = AsyncMock()
+
+    search_input = MagicMock()
+    search_input.count = AsyncMock(return_value=0)
+    search_input.is_visible = AsyncMock(return_value=False)
+
+    new_btn = MagicMock()
+    new_btn.count = AsyncMock(return_value=1)
+    new_btn.scroll_into_view_if_needed = AsyncMock()
+    new_btn.click = AsyncMock()
+
+    menu_item = MagicMock()
+    menu_item.count = AsyncMock(return_value=1)
+    menu_item.is_visible = AsyncMock(return_value=True)
+    menu_item.click = AsyncMock()
+
+    title_box = MagicMock()
+    title_box.wait_for = AsyncMock()
+    title_box.click = AsyncMock()
+
+    create_btn = MagicMock()
+    create_btn.wait_for = AsyncMock()
+    create_btn.evaluate = AsyncMock(return_value=False)
+    create_btn.click = AsyncMock()
+
+    done_btn = MagicMock()
+    done_btn.count = AsyncMock(return_value=1)
+    done_btn.scroll_into_view_if_needed = AsyncMock()
+    done_btn.click = AsyncMock()
+
+    dialog = MagicMock()
+    dialog.wait_for = AsyncMock()
+
+    def dialog_locator(sel):
+        if "search" in sel:
+            return MagicMock(first=search_input)
+        if "new-playlist-button" in sel:
+            return MagicMock(first=new_btn)
+        return MagicMock(first=done_btn)
+
+    dialog.locator.side_effect = dialog_locator
+
+    def page_locator(sel):
+        if "ytcp-video-metadata-playlists" in sel:
+            return MagicMock(first=trigger)
+        if "tp-yt-paper-dialog" in sel:
+            return MagicMock(first=paper_dialog)
+        if "new_playlist" in sel or "text-item-0" in sel:
+            return MagicMock(first=menu_item)
+        if "#textbox" in sel:
+            return MagicMock(first=title_box)
+        if "#create-button" in sel:
+            return MagicMock(first=create_btn)
+        return MagicMock(first=dialog)
+
+    page.locator.side_effect = page_locator
+    # 1st: _try_check_playlist -> not found
+    # 2nd: _try_check_playlist after creation -> found & checked
+    # 3rd: _is_playlist_dialog_open -> True
+    # 4th: _is_playlist_dialog_open after Done -> False
+    # 5th: final _is_playlist_dialog_open -> False
+    page.evaluate = AsyncMock(side_effect=[
+        {"found": False},
+        {"found": True, "alreadyChecked": False, "matched": "new auto playlist"},
+        True,
+        False,
+        False,
+    ])
+    page.keyboard = MagicMock()
+    page.keyboard.press = AsyncMock()
+    page.keyboard.type = AsyncMock()
+
+    await select_playlists(page, "acc1", ["New Auto Playlist"])
+
+    new_btn.click.assert_awaited_once()
+    menu_item.click.assert_awaited_once()
+    page.keyboard.type.assert_awaited_once_with("New Auto Playlist")
+    create_btn.click.assert_awaited_once()
+    done_btn.click.assert_awaited_once()

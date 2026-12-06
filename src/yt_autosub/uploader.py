@@ -278,6 +278,80 @@ async def select_playlists(page: Page, account_id: str, playlists: list[str]) ->
             return True
         return False
 
+    async def _create_playlist(target_name: str) -> bool:
+        """Create a missing playlist directly inside YouTube Studio's playlist dialog."""
+        logger.info(f"[{account_id}] Playlist '{target_name}' not found — creating it automatically...")
+        try:
+            new_btn = dialog.locator(".new-playlist-button button, .new-playlist-button").first
+            if await new_btn.count() == 0:
+                logger.warning(f"[{account_id}] New playlist button not found in playlist dialog")
+                return False
+
+            await new_btn.scroll_into_view_if_needed()
+            await new_btn.click()
+            await asyncio.sleep(1.0)
+
+            # Handle optional menu ('New playlist' / 'New podcast' / 'New course')
+            menu_item = page.locator(
+                "tp-yt-paper-item[test-id='new_playlist'], ytcp-text-menu tp-yt-paper-item#text-item-0"
+            ).first
+            if await menu_item.count() > 0 and await menu_item.is_visible():
+                await menu_item.click()
+                await asyncio.sleep(1.0)
+
+            # Wait for playlist creation modal title textbox (contenteditable div#textbox)
+            title_box = page.locator(
+                "ytcp-playlist-creation-dialog #title-textarea #textbox, ytcp-playlist-creation-dialog #textbox"
+            ).first
+            await title_box.wait_for(state="visible", timeout=10000)
+            await title_box.click(force=True)
+            await page.keyboard.press("Control+A")
+            await page.keyboard.press("Backspace")
+            await page.keyboard.type(target_name)
+            await asyncio.sleep(0.6)
+
+            create_btn = page.locator(
+                "ytcp-playlist-creation-dialog #create-button button, ytcp-playlist-creation-dialog #create-button"
+            ).first
+            await create_btn.wait_for(state="visible", timeout=8000)
+            is_enabled = False
+            for _ in range(16):
+                is_disabled = await create_btn.evaluate(
+                    "el => el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true'"
+                )
+                if not is_disabled:
+                    is_enabled = True
+                    break
+                await asyncio.sleep(0.5)
+
+            if not is_enabled:
+                logger.warning(f"[{account_id}] Create playlist button remained disabled for '{target_name}'")
+                await page.keyboard.press("Escape")
+                await asyncio.sleep(0.5)
+                return False
+
+            await create_btn.click()
+            try:
+                await title_box.wait_for(state="hidden", timeout=10000)
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+
+            # Ensure the newly created playlist is checked (in case Studio doesn't auto-check it)
+            checked = await _try_check_playlist(target_name)
+            logger.info(f"[{account_id}] Playlist '{target_name}' created (checked={checked}).")
+            return True
+        except Exception as e:
+            logger.warning(f"[{account_id}] Failed to auto-create playlist '{target_name}': {e}")
+            try:
+                creation_dlg = page.locator("ytcp-playlist-creation-dialog tp-yt-paper-dialog, ytcp-text-menu tp-yt-paper-dialog").first
+                if await creation_dlg.count() > 0 and await creation_dlg.is_visible():
+                    await page.keyboard.press("Escape")
+                    await asyncio.sleep(0.5)
+            except Exception:
+                pass
+            return False
+
     search_input = dialog.locator("#search-input input, input#search-input, input[role='searchbox']").first
     has_search = await search_input.count() > 0 and await search_input.is_visible()
 
@@ -294,7 +368,9 @@ async def select_playlists(page: Page, account_id: str, playlists: list[str]) ->
             except Exception:
                 pass
         if not found:
-            logger.warning(f"[{account_id}] Playlist '{name}' not found on this channel; skipping")
+            found = await _create_playlist(name)
+        if not found:
+            logger.warning(f"[{account_id}] Playlist '{name}' could not be selected or created on this channel; skipping")
 
     # Click Done ('Xong' / 'Done') button — prefer inner <button> inside .done-button — and VERIFY dialog closes!
     async def _is_playlist_dialog_open() -> bool:
