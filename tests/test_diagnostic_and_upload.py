@@ -130,6 +130,10 @@ async def test_is_video_still_draft_helper():
     from yt_autosub.uploader import _is_video_still_draft
 
     page = MagicMock()
+    page.url = "https://studio.youtube.com/channel/UC123/videos/upload"
+    rows_loc = MagicMock()
+    rows_loc.count = AsyncMock(return_value=1)
+    page.locator.return_value = rows_loc
     page.evaluate = AsyncMock(return_value=True)
     assert await _is_video_still_draft(page, "https://youtu.be/S85e81BD4X4", "El escándalo de la cocaína") is True
 
@@ -150,6 +154,8 @@ async def test_find_and_click_publish_anyway_clicks_secondary_not_confirm():
 
     loc_mock = MagicMock()
     loc_mock.first = btn_mock
+    loc_mock.count = AsyncMock(return_value=1)
+    loc_mock.nth.return_value = btn_mock
     page.locator.return_value = loc_mock
 
     assert await _find_and_click_publish_anyway(page, "acc1") is True
@@ -167,6 +173,7 @@ async def test_find_and_click_publish_anyway_uses_fixed_safe_fallback():
     btn_mock.count = AsyncMock(return_value=0)
     loc_mock = MagicMock()
     loc_mock.first = btn_mock
+    loc_mock.count = AsyncMock(return_value=0)
     page.locator.return_value = loc_mock
     page.evaluate = AsyncMock(return_value={"clicked": "Vẫn xuất bản", "mode": "secondary"})
 
@@ -235,3 +242,129 @@ async def test_handoff_for_verification_keeps_browser_open_and_marks_job():
         if sess._auth_task:
             sess._auth_task.cancel()
         session_manager.sessions.pop(sess.session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_select_playlists_checks_item_and_verifies_dialog_closes():
+    from yt_autosub.uploader import select_playlists
+
+    page = MagicMock()
+
+    trigger = MagicMock()
+    trigger.count = AsyncMock(return_value=1)
+    trigger.scroll_into_view_if_needed = AsyncMock()
+    trigger.click = AsyncMock()
+
+    paper_dialog = MagicMock()
+    paper_dialog.wait_for = AsyncMock()
+
+    search_input = MagicMock()
+    search_input.count = AsyncMock(return_value=0)
+    search_input.is_visible = AsyncMock(return_value=False)
+
+    done_btn = MagicMock()
+    done_btn.count = AsyncMock(return_value=1)
+    done_btn.scroll_into_view_if_needed = AsyncMock()
+    done_btn.click = AsyncMock()
+
+    dialog = MagicMock()
+    dialog.wait_for = AsyncMock()
+
+    def dialog_locator(sel):
+        loc = MagicMock()
+        if "search" in sel:
+            loc.first = search_input
+        else:
+            loc.first = done_btn
+        return loc
+
+    dialog.locator.side_effect = dialog_locator
+
+    def page_locator(sel):
+        loc = MagicMock()
+        if "ytcp-video-metadata-playlists" in sel:
+            loc.first = trigger
+        elif "tp-yt-paper-dialog" in sel:
+            loc.first = paper_dialog
+        else:
+            loc.first = dialog
+        return loc
+
+    page.locator.side_effect = page_locator
+    # 1st evaluate: _try_check_playlist -> found & checked
+    # 2nd evaluate: _is_playlist_dialog_open -> True (before Done click)
+    # 3rd evaluate: _is_playlist_dialog_open -> False (closed after Done click!)
+    # 4th evaluate: final safety check -> False
+    page.evaluate = AsyncMock(side_effect=[
+        {"found": True, "alreadyChecked": False, "matched": "best music"},
+        True,
+        False,
+        False,
+    ])
+    page.keyboard = MagicMock()
+    page.keyboard.press = AsyncMock()
+
+    await select_playlists(page, "acc1", ["Best Music"])
+    done_btn.click.assert_awaited_once()
+    page.keyboard.press.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_select_playlists_falls_back_to_escape_if_dialog_stays_open():
+    from yt_autosub.uploader import select_playlists
+
+    page = MagicMock()
+
+    trigger = MagicMock()
+    trigger.count = AsyncMock(return_value=1)
+    trigger.scroll_into_view_if_needed = AsyncMock()
+    trigger.click = AsyncMock()
+
+    paper_dialog = MagicMock()
+    paper_dialog.wait_for = AsyncMock()
+
+    search_input = MagicMock()
+    search_input.count = AsyncMock(return_value=0)
+    search_input.is_visible = AsyncMock(return_value=False)
+
+    done_btn = MagicMock()
+    done_btn.count = AsyncMock(return_value=1)
+    done_btn.scroll_into_view_if_needed = AsyncMock()
+    done_btn.click = AsyncMock()
+
+    dialog = MagicMock()
+    dialog.wait_for = AsyncMock()
+    dialog.locator.side_effect = lambda sel: MagicMock(first=search_input if "search" in sel else done_btn)
+
+    def page_locator(sel):
+        if "ytcp-video-metadata-playlists" in sel:
+            return MagicMock(first=trigger)
+        if "tp-yt-paper-dialog" in sel:
+            return MagicMock(first=paper_dialog)
+        return MagicMock(first=dialog)
+
+    page.locator.side_effect = page_locator
+    # 1st: _try_check_playlist -> found
+    # 2nd: _is_playlist_dialog_open -> True (attempt 0)
+    # 3rd: _is_playlist_dialog_open -> True (attempt 1 -> DOM click eval next)
+    # 4th: DOM click eval -> None
+    # 5th: _is_playlist_dialog_open -> True (attempt 2 -> DOM click eval next)
+    # 6th: DOM click eval -> None
+    # 7th: final _is_playlist_dialog_open -> True -> Escape #1
+    # 8th: re-check _is_playlist_dialog_open -> False
+    page.evaluate = AsyncMock(side_effect=[
+        {"found": True, "alreadyChecked": True, "matched": "best music"},
+        True,
+        True,
+        None,
+        True,
+        None,
+        True,
+        False,
+    ])
+    page.keyboard = MagicMock()
+    page.keyboard.press = AsyncMock()
+
+    await select_playlists(page, "acc1", ["Best Music"])
+    done_btn.click.assert_awaited_once()
+    page.keyboard.press.assert_awaited_once_with("Escape")

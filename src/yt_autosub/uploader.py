@@ -190,7 +190,7 @@ async def trigger_upload_dialog(page: Page) -> bool:
 
 
 async def select_playlists(page: Page, account_id: str, playlists: list[str]) -> None:
-    """Open YouTube Studio's Playlists selector inside upload details and select matching playlists."""
+    """Open YouTube Studio's Playlists selector inside upload details, check matching playlists, and ensure dialog closes."""
     wanted = [p.strip() for p in playlists if p and p.strip()]
     if not wanted:
         return
@@ -210,40 +210,75 @@ async def select_playlists(page: Page, account_id: str, playlists: list[str]) ->
     await trigger.scroll_into_view_if_needed()
     await trigger.click()
 
+    paper_dialog = page.locator("ytcp-playlist-dialog tp-yt-paper-dialog, ytcp-playlist-dialog #dialog").first
     dialog = page.locator("ytcp-playlist-dialog").first
     try:
-        await dialog.wait_for(state="visible", timeout=10000)
-    except Exception as e:
-        logger.warning(f"[{account_id}] Playlist dialog did not open: {e}")
-        return
+        await paper_dialog.wait_for(state="visible", timeout=10000)
+    except Exception:
+        try:
+            await dialog.wait_for(state="visible", timeout=5000)
+        except Exception as e:
+            logger.warning(f"[{account_id}] Playlist dialog did not open: {e}")
+            return
 
     await asyncio.sleep(0.8)
 
     async def _try_check_playlist(target_name: str) -> bool:
-        target_lower = target_name.lower()
-        items = dialog.locator("ytcp-playlist-item, li, ytcp-checkbox-lit, [role='checkbox']")
-        count = await items.count()
-        for i in range(count):
-            item = items.nth(i)
-            try:
-                text = (await item.inner_text()).strip()
-            except Exception:
-                continue
-            lines = [ln.strip().lower() for ln in text.splitlines() if ln.strip()]
-            if not lines:
-                continue
-            if lines[0] == target_lower or text.lower() == target_lower:
-                checkbox = item.locator("ytcp-checkbox-lit, [role='checkbox'], #checkbox").first
-                target_el = checkbox if await checkbox.count() > 0 else item
-                checked_attr = await target_el.get_attribute("aria-checked")
-                if checked_attr != "true":
-                    await target_el.scroll_into_view_if_needed()
-                    await target_el.click()
-                    await asyncio.sleep(0.3)
-                return True
+        """
+        Locate and check a playlist strictly inside #playlists-list (ytcp-checkbox-group / tp-yt-iron-list)
+        without touching footer buttons like 'New playlist' ('Danh sách phát mới').
+        """
+        result = await page.evaluate(
+            """(targetName) => {
+                const targetLower = targetName.trim().toLowerCase();
+                const dlg = document.querySelector('ytcp-playlist-dialog');
+                if (!dlg) return { found: false };
+
+                const listRoot = dlg.querySelector('#playlists-list, ytcp-checkbox-group') || dlg;
+                const checkboxes = Array.from(listRoot.querySelectorAll('ytcp-checkbox-lit, [role="checkbox"]'));
+                const visitedRows = new Set();
+
+                for (const cb of checkboxes) {
+                    const row = cb.closest('li, label, ytcp-playlist-item, .checkbox-row, .item') || cb.parentElement;
+                    if (!row || visitedRows.has(row)) continue;
+                    visitedRows.add(row);
+
+                    const labelEl = row.querySelector('.label-text, .label, label, span');
+                    const rawText = (labelEl ? labelEl.innerText : row.innerText) || '';
+                    const lines = rawText.split(/\\r?\\n/).map(s => s.trim().toLowerCase()).filter(Boolean);
+                    const fullClean = rawText.replace(/\\s+/g, ' ').trim().toLowerCase();
+                    if (!lines.length && !fullClean) continue;
+
+                    if (lines[0] === targetLower || fullClean === targetLower) {
+                        const innerCb = cb.matches('[role="checkbox"]')
+                            ? cb
+                            : (cb.querySelector('#checkbox, [role="checkbox"]') || cb);
+                        const isChecked =
+                            cb.hasAttribute('checked') ||
+                            cb.getAttribute('aria-checked') === 'true' ||
+                            innerCb.getAttribute('aria-checked') === 'true';
+
+                        if (!isChecked) {
+                            row.scrollIntoView({ block: 'center' });
+                            innerCb.click();
+                        }
+                        return { found: true, alreadyChecked: isChecked, matched: fullClean };
+                    }
+                }
+                return { found: false };
+            }""",
+            target_name,
+        )
+        if result and result.get("found"):
+            await asyncio.sleep(0.35)
+            logger.info(
+                f"[{account_id}] Playlist '{target_name}' "
+                f"{'already checked' if result.get('alreadyChecked') else 'checked'}."
+            )
+            return True
         return False
 
-    search_input = dialog.locator("#search-input input, input[type='search'], input").first
+    search_input = dialog.locator("#search-input input, input#search-input, input[role='searchbox']").first
     has_search = await search_input.count() > 0 and await search_input.is_visible()
 
     for name in wanted:
@@ -261,12 +296,51 @@ async def select_playlists(page: Page, account_id: str, playlists: list[str]) ->
         if not found:
             logger.warning(f"[{account_id}] Playlist '{name}' not found on this channel; skipping")
 
+    # Click Done ('Xong' / 'Done') button — prefer inner <button> inside .done-button — and VERIFY dialog closes!
+    async def _is_playlist_dialog_open() -> bool:
+        try:
+            return await page.evaluate("""() => {
+                const pd = document.querySelector('ytcp-playlist-dialog tp-yt-paper-dialog, ytcp-playlist-dialog #dialog');
+                if (!pd) return false;
+                const st = getComputedStyle(pd);
+                const r = pd.getBoundingClientRect();
+                return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+            }""")
+        except Exception:
+            return False
+
     done_btn = dialog.locator(
-        ".done-button, ytcp-button.done-button, button:has-text('Done'), button:has-text('Xong')"
+        ".done-button button, ytcp-button.done-button button, "
+        ".done-button, ytcp-button.done-button, "
+        "button:has-text('Done'), button:has-text('Xong')"
     ).first
-    if await done_btn.count() > 0:
-        await done_btn.click()
-        await asyncio.sleep(0.6)
+
+    for attempt in range(3):
+        if not await _is_playlist_dialog_open():
+            break
+        try:
+            if attempt == 0 and await done_btn.count() > 0:
+                await done_btn.scroll_into_view_if_needed()
+                await done_btn.click(timeout=5000)
+            else:
+                # Direct DOM click fallback in case a submenu/backdrop intercepted pointer events
+                await page.evaluate("""() => {
+                    const btn = document.querySelector('ytcp-playlist-dialog .done-button button, ytcp-playlist-dialog .done-button');
+                    if (btn) btn.click();
+                }""")
+        except Exception as e:
+            logger.debug(f"[{account_id}] Playlist Done click attempt {attempt + 1} notice: {e}")
+            await page.keyboard.press("Escape")
+        await asyncio.sleep(0.8)
+
+    # Final safety net: never leave ytcp-playlist-dialog open to block subsequent form controls
+    if await _is_playlist_dialog_open():
+        logger.warning(f"[{account_id}] Playlist dialog still open after clicking Done; pressing Escape to dismiss...")
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.5)
+        if await _is_playlist_dialog_open():
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.5)
 
 async def _ensure_visibility_selected(page: Page, account_id: str, visibility_value: str) -> bool:
     """Select visibility radio inside Step 4 and verify Polymer actually marked it checked."""
